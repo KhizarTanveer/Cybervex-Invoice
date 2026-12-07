@@ -1,7 +1,7 @@
-import { supabase } from './supabase';
+import { api, apiEnabled } from './api';
 import { buildView } from './view';
 
-export const emailAvailable = !!supabase;
+export const emailAvailable = apiEnabled;
 
 function safeFilename(s) {
   return s.replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) || 'document';
@@ -22,9 +22,9 @@ export function pdfFilename(inv) {
   return `${safeFilename([inv.number, isQuote && 'Quotation', inv.to?.company].filter(Boolean).join(' - '))}.pdf`;
 }
 
-/** Renders the invoice or quotation as a PDF and emails it through the send-email function. */
+/** Renders the invoice or quotation as a PDF and emails it through the API server. */
 export async function sendInvoiceEmail(inv, settings, { to, subject }) {
-  if (!supabase) throw new Error('Email needs cloud sync (Supabase) to be set up.');
+  if (!apiEnabled) throw new Error('Email needs the server (VITE_API_URL) to be set up.');
 
   const { renderInvoicePdf } = await import('../components/InvoicePdf');
   const blob = await renderInvoicePdf(buildView(inv, settings));
@@ -43,19 +43,18 @@ export async function sendInvoiceEmail(inv, settings, { to, subject }) {
     'Cybervex Digital',
   ].join('\n');
 
-  const { data, error } = await supabase.functions.invoke('send-email', {
-    body: {
-      to,
-      subject,
-      text,
-      filename: pdfFilename(inv),
-      pdfBase64: await blobToBase64(blob),
-    },
-  });
-  if (error) {
-    let message = 'Could not send the email. Please try again.';
-    try { message = (await error.context.json()).error || message; } catch { /* not a JSON reply */ }
-    throw new Error(message);
+  try {
+    return await api('/email', {
+      method: 'POST',
+      body: {
+        to,
+        subject,
+        text,
+        filename: pdfFilename(inv),
+        pdfBase64: await blobToBase64(blob),
+      },
+    });
+  } catch (e) {
+    throw new Error(e?.status ? e.message : 'Could not send the email. Please try again.');
   }
-  return data;
 }

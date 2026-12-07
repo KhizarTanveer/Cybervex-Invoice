@@ -1,34 +1,32 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-// A fake Supabase holding one account's data, recording every write.
+// A fake API server holding one account's data, recording every write.
 const cloud = { invoices: [], settings: null, writes: [] };
-const session = { user: { id: 'user-1' } };
+const session = { token: 't', user: { id: 'user-1', email: 'me@example.test' } };
 
-function table(name) {
-  const rows = () => (name === 'cybervex_invoices' ? cloud.invoices : cloud.settings ? [cloud.settings] : []);
-  return {
-    select: () => ({
-      order: async () => ({ data: rows(), error: null }),
-      maybeSingle: async () => ({ data: rows()[0] ?? null, error: null }),
-    }),
-    upsert: async (value) => {
-      cloud.writes.push({ table: name, value });
-      if (name === 'cybervex_settings') cloud.settings = { user_id: value.user_id, data: value.data };
-      else for (const r of value) cloud.invoices = [...cloud.invoices.filter((i) => i.data.id !== r.id), { data: r.data }];
-      return { error: null };
-    },
-    delete: () => ({ in: async () => ({ error: null }) }),
-  };
+async function fakeApi(path, { method = 'GET', body } = {}) {
+  if (path === '/settings' && method === 'GET') return { data: cloud.settings?.data ?? null };
+  if (path === '/settings' && method === 'PUT') {
+    cloud.writes.push({ table: 'cybervex_settings', value: body });
+    cloud.settings = { user_id: session.user.id, data: body.data };
+    return { ok: true };
+  }
+  if (path === '/invoices' && method === 'GET') return cloud.invoices.map((r) => r.data);
+  if (path === '/invoices' && method === 'PUT') {
+    cloud.writes.push({ table: 'cybervex_invoices', value: body.invoices });
+    for (const inv of body.invoices) cloud.invoices = [...cloud.invoices.filter((i) => i.data.id !== inv.id), { data: inv }];
+    return { ok: true };
+  }
+  if (path === '/invoices/delete') return { ok: true };
+  throw new Error(`unexpected ${method} ${path}`);
 }
 
-vi.mock('./supabase', () => ({
-  supabase: {
-    from: (name) => table(name),
-    auth: {
-      getSession: async () => ({ data: { session } }),
-      onAuthStateChange: () => {},
-    },
-  },
+vi.mock('./api', () => ({
+  apiEnabled: true,
+  api: (...args) => fakeApi(...args),
+  loadSession: () => session,
+  saveSession: () => {},
+  setUnauthorizedHandler: () => {},
 }));
 
 function memoryStorage() {

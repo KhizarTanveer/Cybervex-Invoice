@@ -8,10 +8,15 @@ storage keys, and no shared database.
 
 ```bash
 npm install
-npm run dev      # http://localhost:5180
-npm test         # calculation, numbering and status unit tests
-npm run build    # static build in dist/ (works from any folder or sub-path)
+cp .env.example .env   # then fill it in (see below)
+npm run dev:server     # API server on http://127.0.0.1:5181 (needs MongoDB)
+npm run dev            # app on http://localhost:5180 (forwards /api to the server)
+npm test               # unit tests; server tests run if MongoDB is on localhost
+npm run build          # static build in dist/
+npm start              # production: serves the API and dist/ on PORT
 ```
+
+Node.js 22.10 or newer is required.
 
 ## Workflow
 
@@ -46,42 +51,49 @@ Without cloud sync, invoices are stored only in this browser's `localStorage` (k
 `cybervex-invoice:v1:`). Clearing browser data deletes them, so use **Settings → Export backup**
 regularly and store the file securely.
 
-## Cloud sync (Supabase)
+## Cloud sync (MongoDB)
 
-With Supabase configured, users sign in and their invoices and settings sync across devices.
-The browser copy stays the working copy (instant, works offline); every change is queued and
-uploaded, and the latest data is downloaded on sign-in and when the tab regains focus.
-The first sign-in on a browser uploads the invoices already stored there.
+With the API server running and `VITE_API_URL` set (normally `/api`), users sign in and their invoices and
+settings sync across devices. The browser copy stays the working copy (instant, works offline); every change
+is queued and uploaded, and the latest data is downloaded on sign-in and when the tab regains focus.
+The first sign-in on a browser uploads the invoices already stored there. Leave `VITE_API_URL` empty to run
+local-only.
 
-1. Create a project at [supabase.com](https://supabase.com).
-2. **SQL Editor → New query**: paste [`supabase/schema.sql`](supabase/schema.sql) and run it.
-   It creates the `cybervex_invoices` and `cybervex_settings` tables with Row Level Security, so each account only
-   sees its own data.
-3. **Authentication → Sign In / Providers → Email**: turn **off** "Allow new users to sign up".
-   Then **Authentication → Users → Add user** to create each login (email + password, auto-confirm).
-4. **Project Settings → API**: copy the Project URL and the `anon` public key into `.env`
-   (see `.env.example`) and into your host's environment variables
-   (`VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`), then redeploy.
-   Never use the `service_role` key in this app.
+The server ([`server/`](server/)) is a small Express app. It keeps the data in MongoDB (`users`, `invoices`,
+`settings`), checks every request against the signed-in user, and blocks duplicate invoice numbers per account.
+Settings in `.env` (see [`.env.example`](.env.example)): `MONGODB_URI`, `MONGODB_DB`, `JWT_SECRET` (a long
+random string), `PORT`, and the SMTP values. None of these reach the browser; only `VITE_` values do.
 
-Leave the variables empty to run local-only.
+### Logins
+
+There is no public sign-up. Manage logins on the server:
+
+```bash
+npm run user -- add you@example.com        # asks for the password
+npm run user -- password you@example.com   # change a password
+npm run user -- list
+npm run user -- remove you@example.com     # deletes the login and all its data
+```
+
+### Moving existing data from Supabase
+
+Supabase is only read, never changed, and running it again is safe.
+
+```bash
+npm run migrate -- you@example.com   # asks for that account's Supabase password
+```
+
+This copies the account's invoices and settings, checks every record arrived unchanged, and creates the
+MongoDB login with the same email, user id and password. To copy every account at once, add
+`SUPABASE_SERVICE_ROLE_KEY` to `.env` and run `npm run migrate -- --all`, then set each password with
+`npm run user -- password <email>`.
 
 ## Email (Send mail)
 
 **Send mail** on the dashboard emails the invoice or quotation PDF to the client through the
-Titan mailbox (`smtp.titan.email`, port 465). The sending runs in the Supabase Edge Function
-[`supabase/functions/send-email`](supabase/functions/send-email/index.ts). The SMTP password is kept
-in that function's secrets and never reaches the browser. Only signed-in users can send.
-
-1. **Supabase → Edge Functions → Secrets**: add `SMTP_USER` (the mailbox address) and `SMTP_PASS`.
-   Optional: `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM_NAME` (defaults: `smtp.titan.email`, `465`, `Cybervex Digital`).
-2. Deploy the function, either from the dashboard (**Edge Functions → Deploy a new function**, name it
-   `send-email`, paste `index.ts`) or with the CLI:
-   ```bash
-   npx supabase login
-   npx supabase functions deploy send-email --project-ref <your-project-ref>
-   ```
-Never put the SMTP password in `.env` or any `VITE_` variable: those are bundled into the browser.
+Titan mailbox (`smtp.titan.email`, port 465). The API server sends it, using `SMTP_USER` and `SMTP_PASS`
+from `.env` (optional: `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM_NAME`). Only signed-in users can send.
+Never put the SMTP password in a `VITE_` variable: those are bundled into the browser.
 
 ## Assets
 

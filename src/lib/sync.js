@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { bumpCounters, mergeCounters } from './numbering';
-import { supabase } from './supabase';
+import { api, apiEnabled, loadSession, saveSession, setUnauthorizedHandler } from './api';
 import { KEYS, exportBackup, getState, replaceAll, setChangeHook } from './storage';
 
 // Cloud sync. The browser copy stays the working copy, so the app is instant and
@@ -16,7 +16,7 @@ export const PRE_SYNC_KEY = 'cybervex-invoice:v1:pre-sync-backup';
 const SEED_KEY = 'cybervex-invoice:v1:settings-seed';
 const FOCUS_REFRESH_MS = 30_000;
 
-export const syncEnabled = !!supabase;
+export const syncEnabled = apiEnabled;
 
 // ---- auth + status store ---------------------------------------------------
 let auth = { ready: !syncEnabled, session: null, status: 'idle', error: '', loaded: false };
@@ -57,8 +57,7 @@ let running = null;
 /** First sign-in in this browser: upload its settings only when the account has none saved. */
 async function seedSettings() {
   if (!localStorage.getItem(SEED_KEY)) return;
-  const { data, error } = await supabase.from('cybervex_settings').select('user_id').maybeSingle();
-  if (error) throw error;
+  const { data } = await api('/settings');
   if (!data) enqueue({ settings: true });
   localStorage.removeItem(SEED_KEY);
 }
@@ -71,25 +70,16 @@ async function flush() {
   const rows = q.invoices
     .map((id) => byId.get(id))
     .filter(Boolean)
-    .map((inv) => ({ id: inv.id, number: inv.number, data: inv, updated_at: inv.updatedAt || new Date().toISOString() }));
-  if (rows.length) {
-    const { error } = await supabase.from('cybervex_invoices').upsert(rows);
-    if (error) throw error;
-  }
-  if (q.deleted.length) {
-    const { error } = await supabase.from('cybervex_invoices').delete().in('id', q.deleted);
-    if (error) throw error;
-  }
+    .map((inv) => ({ id: inv.id, data: inv }));
+  if (rows.length) await api('/invoices', { method: 'PUT', body: { invoices: rows.map((r) => r.data) } });
+  if (q.deleted.length) await api('/invoices/delete', { method: 'POST', body: { ids: q.deleted } });
   if (q.settings || q.counters) {
-    const { data: saved, error: readError } = await supabase.from('cybervex_settings').select('data').maybeSingle();
-    if (readError) throw readError;
+    const { data: saved } = await api('/settings');
     // Only an explicit save replaces the saved settings. Otherwise the account's
     // settings stay exactly as they are and only the invoice counters move on.
-    const base = q.settings || !saved ? settings : saved.data;
-    const data = { ...base, counters: mergeCounters(saved?.data?.counters, settings.counters) };
-    const { error } = await supabase.from('cybervex_settings')
-      .upsert({ user_id: auth.session.user.id, data, updated_at: new Date().toISOString() });
-    if (error) throw error;
+    const base = q.settings || !saved ? settings : saved;
+    const data = { ...base, counters: mergeCounters(saved?.counters, settings.counters) };
+    await api('/settings', { method: 'PUT', body: { data } });
   }
 
   // Clear only what was sent. An invoice or settings edited again while
@@ -108,22 +98,17 @@ async function flush() {
 }
 
 async function pull() {
-  const [inv, set] = await Promise.all([
-    supabase.from('cybervex_invoices').select('data').order('updated_at', { ascending: false }),
-    supabase.from('cybervex_settings').select('data').maybeSingle(),
-  ]);
-  if (inv.error) throw inv.error;
-  if (set.error) throw set.error;
+  const [remoteInvoices, { data: remoteSettings }] = await Promise.all([api('/invoices'), api('/settings')]);
 
   // Changes made while this download ran are still queued: keep the local versions.
   const q = readQueue();
   const local = getState();
   const keep = new Set(q.invoices);
   const deleted = new Set(q.deleted);
-  const remote = inv.data.map((r) => r.data).filter((i) => !keep.has(i.id) && !deleted.has(i.id));
+  const remote = remoteInvoices.filter((i) => !keep.has(i.id) && !deleted.has(i.id));
   const invoices = [...local.invoices.filter((i) => keep.has(i.id)), ...remote];
 
-  const base = q.settings || !set.data ? local.settings : set.data.data;
+  const base = q.settings || !remoteSettings ? local.settings : remoteSettings;
   let counters = mergeCounters(local.settings.counters, base.counters);
   for (const i of invoices) counters = bumpCounters(counters, i.number);
   replaceAll({ invoices, settings: { ...base, counters } });
@@ -152,9 +137,7 @@ export function syncNow() {
 
 function friendly(e) {
   const msg = e?.message ?? String(e);
-  if (/cybervex_invoices_user_number_key|duplicate key/i.test(msg)) {
-    return 'An invoice number is already used by another invoice in your account. Change it and save again.';
-  }
+  if (e?.status === 401) return 'Please sign in again.';
   if (/fetch|network/i.test(msg)) return 'Could not reach the server. Changes are kept on this device.';
   return msg;
 }
@@ -187,8 +170,14 @@ function onSignedIn(session) {
 }
 
 export async function signIn(email, password) {
-  const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
-  if (error) throw new Error(error.message === 'Invalid login credentials' ? 'Wrong email or password.' : error.message);
+  let session;
+  try {
+    session = await api('/auth/login', { method: 'POST', body: { email: email.trim(), password } });
+  } catch (e) {
+    throw new Error(e?.status ? e.message : 'Could not reach the server. Check your connection and try again.');
+  }
+  saveSession(session);
+  onSignedIn(session);
 }
 
 /** Signs out and removes this account's data from the browser. */
@@ -197,7 +186,7 @@ export async function signOut() {
     await syncNow();
     if (pendingCount() > 0 && !window.confirm('Some changes have not reached the server yet and will be lost. Sign out anyway?')) return;
   }
-  await supabase.auth.signOut();
+  saveSession(null);
   setAuth({ session: null, status: 'idle', loaded: false });
   writeQueue(emptyQueue());
   localStorage.removeItem(USER_KEY);
@@ -212,15 +201,16 @@ if (syncEnabled) {
     syncNow();
   });
 
-  supabase.auth.getSession().then(({ data }) => {
-    if (data.session) onSignedIn(data.session);
-    else setAuth({ ready: true });
+  // The login expired or was removed: show the sign-in page. This browser's
+  // data and queued changes are kept, and upload after signing in again.
+  setUnauthorizedHandler(() => {
+    saveSession(null);
+    setAuth({ session: null, status: 'idle', loaded: false });
   });
-  supabase.auth.onAuthStateChange((event, session) => {
-    if (event === 'SIGNED_IN' && session && auth.session?.user.id !== session.user.id) onSignedIn(session);
-    else if (event === 'SIGNED_OUT') setAuth({ session: null, status: 'idle', loaded: false });
-    else if (session) setAuth({ session });
-  });
+
+  const saved = loadSession();
+  if (saved) queueMicrotask(() => onSignedIn(saved));
+  else setAuth({ ready: true });
 
   window.addEventListener('focus', () => {
     if (auth.session && Date.now() - (auth.lastSync ?? 0) > FOCUS_REFRESH_MS) syncNow();
